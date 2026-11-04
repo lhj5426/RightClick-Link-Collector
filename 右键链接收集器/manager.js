@@ -108,7 +108,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const emptyState = document.getElementById("emptyState");
   const totalCount = document.getElementById("totalCount");
   const searchInput = document.getElementById("searchInput");
-  const copyAllBtn = document.getElementById("copyAllBtn");
+  const clearVisitBtn = document.getElementById("clearVisitBtn");
   const saveHtmlBtn = document.getElementById("saveHtmlBtn");
   const saveTxtBtn = document.getElementById("saveTxtBtn");
   const setExportPrefixBtn = document.getElementById("setExportPrefixBtn");
@@ -159,7 +159,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const importDataDropdownWrap = headerImportDataBtn ? headerImportDataBtn.closest(".dropdown") : null;
   let exportFilePrefix = '';
 
-  if (headerLeft && copyAllBtn && clearAllBtn && saveHtmlDropdown && saveTxtBtn && exportDataDropdownWrap && importDataDropdownWrap && openUtagsManagerBtn) {
+  if (headerLeft && clearVisitBtn && clearAllBtn && saveHtmlDropdown && saveTxtBtn && exportDataDropdownWrap && importDataDropdownWrap && openUtagsManagerBtn) {
     let titleGroup = headerLeft.querySelector(".header-title-group");
     if (!titleGroup) {
       titleGroup = document.createElement("div");
@@ -178,7 +178,7 @@ document.addEventListener("DOMContentLoaded", () => {
       headerLeft.appendChild(buttonGrid);
     }
 
-    buttonGrid.appendChild(copyAllBtn);
+    buttonGrid.appendChild(clearVisitBtn);
     buttonGrid.appendChild(exportDataDropdownWrap);
     buttonGrid.appendChild(importDataDropdownWrap);
     buttonGrid.appendChild(openUtagsManagerBtn);
@@ -203,7 +203,7 @@ document.addEventListener("DOMContentLoaded", () => {
     saveHtmlBtn.innerHTML = `保存HTML <span class="caret">▼</span>`;
   }
 
-  copyAllBtn?.classList.add("header-top-action");
+  clearVisitBtn?.classList.add("header-top-action");
   clearAllBtn?.classList.add("header-top-action");
   
   // 工具函数
@@ -1173,12 +1173,40 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
   
+  // 访问历史最多显示 7 条，超出的把最早那条挤掉
+  const VISIT_HISTORY_MAX = 7;
+
+  // 把访问历史渲染成若干行「访问 N 次 / 上次访问: 时间」
+  function buildVisitMetaHtml(data) {
+    if (!data) return '';
+    const history = Array.isArray(data.history) && data.history.length > 0
+      ? data.history
+      : (data.count > 0 ? [{ count: data.count, time: data.lastVisited }] : []);
+    return history.map(item => {
+      const count = Number(item.count) || 0;
+      const timeText = item.time ? new Date(item.time).toLocaleString('zh-CN') : '';
+      const cls = count > 0 ? `visited-${((count - 1) % 7) + 1}` : '';
+      return `<div class="link-meta"><span class="link-visits ${cls}">访问 ${count} 次</span><span class="link-date">上次访问: ${timeText}</span></div>`;
+    }).join('');
+  }
+
   // 记录访问
   function recordVisit(url) {
     const visited = getVisitedLinks();
     const data = visited[url] || { count: 0 };
+
+    // 老数据没有 history，先用上一次的状态补一条，保证记录连续
+    let history = Array.isArray(data.history) ? data.history.slice() : [];
+    if (history.length === 0 && data.count > 0 && data.lastVisited) {
+      history.push({ count: data.count, time: data.lastVisited });
+    }
+
     data.count++;
     data.lastVisited = new Date().toISOString();
+    history.push({ count: data.count, time: data.lastVisited });
+    while (history.length > VISIT_HISTORY_MAX) history.shift();
+    data.history = history;
+
     visited[url] = data;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(visited));
     
@@ -1191,29 +1219,20 @@ document.addEventListener("DOMContentLoaded", () => {
     const linkCards = document.querySelectorAll('.link-card');
     linkCards.forEach(card => {
       const linkEl = card.querySelector('.link-url');
-      if (linkEl && linkEl.dataset.url === url) {
-        const content = card.querySelector('.link-content');
-        
-        // 移除旧的访问信息
-        const oldVisitInfo = content.querySelector('.link-meta:last-of-type');
-        if (oldVisitInfo && oldVisitInfo.querySelector('.link-visits')) {
-          oldVisitInfo.remove();
-        }
-        
-        // 添加新的访问信息
-        const visitCount = data.count;
-        const lastVisited = new Date(data.lastVisited).toLocaleString('zh-CN');
-        const visitClass = `visited-${((visitCount - 1) % 7) + 1}`;
-        
-        const visitInfo = document.createElement('div');
-        visitInfo.className = 'link-meta';
-        visitInfo.innerHTML = `
-          <span class="link-visits ${visitClass}">访问 ${visitCount} 次</span>
-          <span class="link-date">上次访问: ${lastVisited}</span>
-        `;
-        
-        const actions = content.querySelector('.link-actions');
-        content.insertBefore(visitInfo, actions);
+      if (!linkEl || linkEl.dataset.url !== url) return;
+      const content = card.querySelector('.link-content');
+      if (!content) return;
+
+      // 清掉这张卡上所有旧的访问行，再按历史整体重画
+      content.querySelectorAll('.link-meta').forEach(el => {
+        if (el.querySelector('.link-visits')) el.remove();
+      });
+
+      const actions = content.querySelector('.link-actions');
+      const holder = document.createElement('div');
+      holder.innerHTML = buildVisitMetaHtml(data);
+      while (holder.firstChild) {
+        content.insertBefore(holder.firstChild, actions);
       }
     });
   }
@@ -2628,16 +2647,7 @@ document.addEventListener("DOMContentLoaded", () => {
     card.dataset.linkId = link.id;
     
     const visitData = visited[link.url];
-    const visitCount = visitData ? visitData.count : 0;
-    const lastVisited = visitData ? new Date(visitData.lastVisited).toLocaleString('zh-CN') : '';
-    const visitClass = visitCount > 0 ? `visited-${((visitCount - 1) % 7) + 1}` : '';
-    
-    const visitInfo = visitCount > 0 
-      ? `<div class="link-meta">
-          <span class="link-visits ${visitClass}">访问 ${visitCount} 次</span>
-          <span class="link-date">上次访问: ${lastVisited}</span>
-        </div>`
-      : '';
+    const visitInfo = buildVisitMetaHtml(visitData);
     
     // 获取分组信息
     const groupId = link.groupId;
@@ -2712,6 +2722,7 @@ document.addEventListener("DOMContentLoaded", () => {
           <button class="link-btn link-btn-note" data-id="${link.id}">🏷️ 标签</button>
           <button class="link-btn link-btn-move" data-id="${link.id}">📁 移动</button>
           <button class="link-btn link-btn-copy" data-url="${escapeHtml(link.url)}">📋 复制</button>
+          <button class="link-btn link-btn-clear-visit" data-url="${escapeHtml(link.url)}" title="只清除这一条链接的访问次数与上次访问时间">🧹 清理访问</button>
           <button class="link-btn link-btn-delete" data-id="${link.id}">🗑️ 删除</button>
         </div>
       </div>
@@ -2772,16 +2783,15 @@ document.addEventListener("DOMContentLoaded", () => {
       });
     });
     
-    // 点击链接记录访问(左键和中键都记录)
+    // 点击链接记录访问：左键走 click、中键走 mousedown，两者互斥，避免同一次点击被记两遍
     const linkEl = card.querySelector(".link-url");
     linkEl.addEventListener("mousedown", (e) => {
-      // button 0 = 左键, button 1 = 中键
-      if (e.button === 0 || e.button === 1) {
+      // 中键（button 1）不会触发 click 事件，只能在这里记录
+      if (e.button === 1) {
         recordVisit(e.currentTarget.dataset.url);
       }
     });
     linkEl.addEventListener("click", (e) => {
-      // 左键点击也记录(兼容性)
       if (e.button === 0) {
         recordVisit(e.currentTarget.dataset.url);
       }
@@ -2814,6 +2824,31 @@ document.addEventListener("DOMContentLoaded", () => {
           e.currentTarget.textContent = "📋 复制";
         }, 1500);
       });
+    });
+
+    // 清理这一条链接的访问记录（只对本条有效）
+    card.querySelector(".link-btn-clear-visit").addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const url = btn.dataset.url;
+      const visited = getVisitedLinks();
+      if (!visited[url]) {
+        btn.textContent = "无记录";
+        setTimeout(() => { btn.textContent = "🧹 清理访问"; }, 1200);
+        return;
+      }
+      delete visited[url];
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(visited));
+      const content = btn.closest(".link-content");
+      // 访问行可能残留多行，全部清掉
+      if (content) {
+        content.querySelectorAll(".link-meta").forEach(el => {
+          if (el.querySelector(".link-visits")) el.remove();
+        });
+      }
+      btn.textContent = "✓ 已清理";
+      setTimeout(() => { btn.textContent = "🧹 清理访问"; }, 1500);
+      // 未访问/已访问分组视图下需要重新分组
+      if (currentView === "unvisited") renderLinks();
     });
     
     // 删除按钮
@@ -3903,23 +3938,21 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
   
-  // 复制全部
-  copyAllBtn.addEventListener("click", () => {
-    if (allLinks.length === 0) {
-      alert("没有链接可复制！");
+  // 清空访问记录（访问次数 + 上次访问时间）
+  clearVisitBtn.addEventListener("click", () => {
+    const visited = getVisitedLinks();
+    const visitCount = Object.keys(visited).length;
+    if (visitCount === 0) {
+      alert("没有访问记录！");
       return;
     }
-    
-    const text = allLinks.map((l, i) => 
-      `${i + 1}. ${l.url}\n来源: ${l.title || l.page || '未知'}\n日期: ${l.date || ''}`
-    ).join("\n\n");
-    
-    navigator.clipboard.writeText(text).then(() => {
-      copyAllBtn.textContent = "✓ 已复制";
-      setTimeout(() => {
-        copyAllBtn.textContent = "📋 复制全部";
-      }, 1500);
-    });
+    if (!confirm(`确定清空 ${visitCount} 个链接的访问记录（访问次数、上次访问时间）吗？`)) return;
+    localStorage.removeItem(STORAGE_KEY);
+    renderLinks();
+    clearVisitBtn.textContent = "✓ 已清空";
+    setTimeout(() => {
+      clearVisitBtn.textContent = "🧹 清空访问";
+    }, 1500);
   });
   
   // 保存HTML下拉菜单事件
