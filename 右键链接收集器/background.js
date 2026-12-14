@@ -21,6 +21,27 @@ function isGalleryUrlWithPageCount(url) {
   return /^https?:\/\/(?:exhentai|e-hentai)\.org\/g\/[^/]+\/[^/]+\/?$/i.test(String(url || '').trim());
 }
 
+// 从 E-Hentai / ExHentai 搜索页链接里提取页面序号（next / page 参数的纯数字）。
+// 列表页翻页靠 next=数字 定位，取到后打成一个纯数字标签，方便看出是哪一页。
+// next=undefined 或没有数字时返回 null，不打标签。
+function extractSearchPageSerialTag(url) {
+  const raw = String(url || '').trim();
+  if (!/^https?:\/\/(?:exhentai|e-hentai)\.org\//i.test(raw)) return null;
+  try {
+    const parsed = new URL(raw);
+    const candidate = parsed.searchParams.get('next') || parsed.searchParams.get('page');
+    const match = String(candidate || '').match(/\d+/);
+    if (!match) return null;
+    return {
+      text: match[0],
+      color: '#4527a0',
+      textColor: '#ffffff'
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
 function normalizePageCount(value) {
   const text = String(value || '').trim();
   const match = text.match(/(\d+)/);
@@ -368,9 +389,23 @@ function createContextMenus(done) {
             contexts: ["link"]
           });
           
+          // 无分组时同样用父菜单承载「保存」和「更新缩略图」，
+          // 保证页面右键始终只有一个顶级项，不会再被塞进第三层
+          chrome.contextMenus.create({
+            id: "savePageParent",
+            title: "\u0030-\u4fdd\u5b58\u5f53\u524d\u9875\u9762\u5230\u6536\u96c6\u5668",
+            contexts: ["page"]
+          });
           chrome.contextMenus.create({
             id: "savePage_global",
-            title: "\u0030-\u4fdd\u5b58\u5f53\u524d\u9875\u9762\u5230\u6536\u96c6\u5668",
+            parentId: "savePageParent",
+            title: "\u5168\u5c40\uff08\u65e0\u5206\u7ec4\uff09",
+            contexts: ["page"]
+          });
+          chrome.contextMenus.create({
+            id: 'refreshSnapshot',
+            parentId: "savePageParent",
+            title: '更新缩略图',
             contexts: ["page"]
           });
           
@@ -427,7 +462,14 @@ function createContextMenus(done) {
               contexts: ["page"]
             });
           });
-          
+
+          // 更新缩略图放在所有分组的末尾
+          chrome.contextMenus.create({
+            id: 'refreshSnapshot',
+            parentId: "savePageParent",
+            title: '更新缩略图',
+            contexts: ["page"]
+          });
 
           console.log(`创建了带分组的菜单（${groups.length} 个分组）`);
         }
@@ -589,13 +631,101 @@ function notifySaveAborted(failedWhat, timeoutMs) {
   }
 }
 
+// 「更新缩略图」核心逻辑：
+// 1. 取当前标签页完整网址，在已存条目里找 url 完全相等的那一条；
+// 2. 重截当前可见画面，用该条目 id 覆盖快照（同一 id put 即替换，不产生新条目）；
+// 3. 若该条目原本 hasSnapshot=false，同步补上标记再写回，管理页才会显示缩略图。
+async function handleRefreshSnapshot(tab) {
+  const currentUrl = String(tab?.url || '').trim();
+  if (!currentUrl) {
+    console.warn('更新缩略图：无法读取当前网址');
+    return;
+  }
+
+  let links = [];
+  try {
+    links = await DB.getAllLinks();
+  } catch (e) {
+    console.error('更新缩略图：读取链接失败', e);
+    return;
+  }
+
+  // 完整网址精确匹配
+  const target = links.find(link => String(link?.url || '').trim() === currentUrl);
+  if (!target) {
+    console.warn('更新缩略图：没有找到网址完全匹配的已存条目', currentUrl.slice(0, 80));
+    if (tab?.id) {
+      sendNotificationToTab(tab.id, tab.url, {
+        action: 'showNotification',
+        title: '更新缩略图：未找到匹配条目，请先保存这条链接',
+        url: currentUrl
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  if (!tab?.id) {
+    console.warn('更新缩略图：当前标签页无效，无法截图');
+    return;
+  }
+
+  let dataUrl = null;
+  try {
+    dataUrl = await withTimeout(
+      captureVisibleTabCompat(tab.windowId, { format: 'jpeg', quality: 80 }),
+      10000,
+      '更新缩略图截图'
+    );
+  } catch (e) {
+    console.error('更新缩略图：截图失败', e);
+    if (tab?.id) {
+      sendNotificationToTab(tab.id, tab.url, {
+        action: 'showNotification',
+        title: e && e.isTimeout ? '更新缩略图：截图超时，请重试' : '更新缩略图：截图失败，请重试',
+        url: currentUrl
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  if (!dataUrl) {
+    console.warn('更新缩略图：截图结果为空');
+    return;
+  }
+
+  try {
+    await DB.saveSnapshot(target.id, dataUrl);
+    if (!target.hasSnapshot) {
+      target.hasSnapshot = true;
+      await DB.saveLink(target);
+    }
+    console.log('✅ 更新缩略图成功:', String(target.url).slice(0, 80));
+    if (tab?.id) {
+      sendNotificationToTab(tab.id, tab.url, {
+        action: 'showNotification',
+        title: '缩略图已更新',
+        url: currentUrl,
+        hasSnapshot: true,
+        snapshotDataUrl: dataUrl
+      }).catch(() => {});
+    }
+  } catch (e) {
+    console.error('更新缩略图：写入快照失败', e);
+  }
+}
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   let trace = null;
   try {
     const menuId = info.menuItemId;
-    
 
-    
+    // 「更新缩略图」：按当前网页完整网址精确匹配已存条目，重截当前画面覆盖其快照。
+    // 独立于保存流程，不生成新条目、不改原条目的标题/标签/分组等任何字段。
+    if (menuId === 'refreshSnapshot') {
+      await handleRefreshSnapshot(tab);
+      return;
+    }
+
     // 解析菜单 ID 获取分组 ID
     let groupId = null;
     let isSaveLink = false;
@@ -890,6 +1020,13 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     }
 
     item.clickPoint = finalizeClickPoint(item.clickPoint);
+
+    // 搜索页链接（?next=数字）打上纯数字序号标签，看出是哪一页。
+    // 放在所有画廊元数据判断之后，避免干扰原有标签抓取逻辑。
+    const pageSerialTag = extractSearchPageSerialTag(item.url);
+    if (pageSerialTag) {
+      item.tags = mergeTagItems(item.tags, [pageSerialTag]);
+    }
 
     trace.mark('画廊元数据');
     await saveLinkItem(item, tab?.id, groupName, snapshotDataUrl, groupColor, groupTextColor, tab?.url);
