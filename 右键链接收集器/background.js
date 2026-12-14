@@ -944,7 +944,11 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
               width: window.innerWidth,
               height: window.innerHeight,
               dpr: window.devicePixelRatio,
-              galleryTagRecords: extractGalleryTagRecords(),
+              // 只在画廊详情页 /g/xxx/xxx/ 读取标签；搜索页等非画廊页即使含 /tag/ 锚点也不抓，
+              // 否则会把结果列表里各个画廊的标签误当成当前条目的标签。
+              galleryTagRecords: /^https?:\/\/(?:exhentai|e-hentai)\.org\/g\/[^/]+\/[^/]+\/?$/i.test(location.href)
+                ? extractGalleryTagRecords()
+                : [],
               pageCount: /^https?:\/\/(?:exhentai|e-hentai)\.org\/g\/[^/]+\/[^/]+\/?$/i.test(location.href)
                 ? extractPageCountFromDocument()
                 : null
